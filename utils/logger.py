@@ -1,147 +1,103 @@
+"""
+Rotating-file + colorised console logger with sensible defaults.
+"""
+
 import logging
-import os
 import sys
-import traceback
 from logging.handlers import RotatingFileHandler
-from typing import List
+from pathlib import Path
 
-try:
-    from rich.logging import RichHandler
-    RICH_AVAILABLE = True
-except ImportError:
-    RICH_AVAILABLE = False
+LOG_FMT = "%(asctime)s | %(levelname)-7s | %(name)-18s | %(message)s"
+DATE_FMT = "%Y-%m-%d %H:%M:%S"
 
-LOG_FILE = "/tmp/clone.log"
-ERROR_FILE = "/tmp/errors.log"
+# ---------------------------------------------------------------------------
+# ANSI colour codes for console
+# ---------------------------------------------------------------------------
+_RESET = "\033[0m"
+_BOLD = "\033[1m"
+_DIM = "\033[2m"
 
-_logging_setup_done = False
+COLOURS = {
+    logging.DEBUG: "\033[38;5;244m",     # grey
+    logging.INFO: "\033[38;5;39m",       # cyan
+    logging.WARNING: "\033[38;5;214m",   # orange
+    logging.ERROR: "\033[38;5;196m",     # red
+    logging.CRITICAL: "\033[1;37;41m",   # white on red bg
+}
+
+LEVEL_ICON = {
+    logging.DEBUG: "⚙",
+    logging.INFO: "•",
+    logging.WARNING: "⚠",
+    logging.ERROR: "✗",
+    logging.CRITICAL: "☠",
+}
 
 
-def _ensure_log_dirs() -> bool:
-    """Ensure /tmp directory is writable. Return True if accessible."""
-    try:
-        os.makedirs("/tmp", exist_ok=True)
-        return True
-    except Exception:
-        return False
+class ColourFormatter(logging.Formatter):
+    """ANSI-coloured console formatter with icons."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        colour = COLOURS.get(record.levelno, "")
+        icon = LEVEL_ICON.get(record.levelno, " ")
+        # Format:  icon | module          | message
+        msg = f"{colour}{icon} {record.name:<20s} │ {record.getMessage()}{_RESET}"
+        if record.levelno >= logging.ERROR:
+            msg = f"{_BOLD}{msg}"
+        return msg
 
 
-def setup_logging() -> None:
-    """
-    Configure root logger with rotating file handlers and rich console output.
-    Safe to call multiple times — only initializes once.
-    """
-    global _logging_setup_done
-    if _logging_setup_done:
-        return
-    _logging_setup_done = True
+class PlainFileFormatter(logging.Formatter):
+    """Plain text format for log files — no ANSI."""
 
-    tmp_ok = _ensure_log_dirs()
+    def __init__(self) -> None:
+        super().__init__(LOG_FMT, datefmt=DATE_FMT)
 
+
+def setup_logging(log_dir: Path, level: int = logging.INFO) -> logging.Logger:
+    """Configure root logger and return it."""
+
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_file = log_dir / "bot.log"
+
+    # --- Console handler (coloured) ---
+    console = logging.StreamHandler(sys.stdout)
+    console.setLevel(level)
+    console.setFormatter(ColourFormatter())
+
+    # --- Rotating file handler (plain, 5 MB × 3 backups) ---
+    file_handler = RotatingFileHandler(
+        str(log_file), maxBytes=5 * 1024 * 1024, backupCount=3, encoding="utf-8"
+    )
+    file_handler.setLevel(level)
+    file_handler.setFormatter(PlainFileFormatter())
+
+    # --- Root logger ---
     root = logging.getLogger()
-    root.setLevel(logging.DEBUG)
+    root.setLevel(level)
+    root.handlers.clear()
+    root.addHandler(console)
+    root.addHandler(file_handler)
 
-    fmt = logging.Formatter(
-        "[%(asctime)s] [%(levelname)s] [%(filename)s:%(lineno)d] %(message)s",
-        datefmt="%Y-%m-%d %H:%M:%S",
-    )
+    # --- Silence noisy libraries ---
+    for noisy in ("pyrogram", "aiohttp", "urllib3", "charset_normalizer"):
+        logging.getLogger(noisy).setLevel(logging.WARNING)
 
-    # ─── Main file handler ────────────────────────────────────
-    if tmp_ok:
-        try:
-            main_handler = RotatingFileHandler(
-                LOG_FILE,
-                maxBytes=10 * 1024 * 1024,
-                backupCount=3,
-                encoding="utf-8",
-            )
-            main_handler.setLevel(logging.INFO)
-            main_handler.setFormatter(fmt)
-            root.addHandler(main_handler)
-        except Exception as e:
-            print(f"Warning: Cannot create main log file: {e}", file=sys.stderr)
-
-    # ─── Error file handler ───────────────────────────────────
-    if tmp_ok:
-        try:
-            error_handler = RotatingFileHandler(
-                ERROR_FILE,
-                maxBytes=10 * 1024 * 1024,
-                backupCount=3,
-                encoding="utf-8",
-            )
-            error_handler.setLevel(logging.ERROR)
-            error_handler.setFormatter(fmt)
-            root.addHandler(error_handler)
-        except Exception as e:
-            print(f"Warning: Cannot create error log file: {e}", file=sys.stderr)
-
-    # ─── Console handler ──────────────────────────────────────
-    if RICH_AVAILABLE:
-        console_handler = RichHandler(
-            level=logging.INFO,
-            show_time=True,
-            show_path=True,
-            markup=True,
-        )
-        root.addHandler(console_handler)
-    else:
-        console_handler = logging.StreamHandler(sys.stdout)
-        console_handler.setLevel(logging.INFO)
-        console_handler.setFormatter(fmt)
-        root.addHandler(console_handler)
-
-    # Suppress noisy third-party loggers
-    logging.getLogger("telethon").setLevel(logging.WARNING)
-    logging.getLogger("pyrogram").setLevel(logging.WARNING)
-    logging.getLogger("asyncio").setLevel(logging.WARNING)
+    logging.getLogger("config").info("Logging initialised — file: %s", log_file)
+    return root
 
 
-def get_logger(name: str) -> logging.Logger:
-    """
-    Get a named logger. Sets up logging if not already done.
+def tail_log(log_dir: Path, lines: int = 40, level: str | None = None) -> str:
+    """Return last *lines* lines of the bot log, optionally filtered by level."""
+    log_file = log_dir / "bot.log"
+    if not log_file.exists():
+        return "(no log file yet)"
 
-    Args:
-        name: Logger name (usually __name__)
+    with open(log_file, "r", encoding="utf-8") as f:
+        all_lines = f.readlines()
 
-    Returns:
-        logging.Logger instance
-    """
-    if not _logging_setup_done:
-        setup_logging()
-    return logging.getLogger(name)
+    if level:
+        needle = f" | {level.upper():<7}"
+        all_lines = [l for l in all_lines if needle in l]
 
-
-def log_error(msg_id: int, error: Exception, traceback_str: str) -> None:
-    """
-    Write a structured error entry to the error log.
-
-    Args:
-        msg_id: Telegram message ID that caused the error
-        error: The exception object
-        traceback_str: Full traceback string from traceback.format_exc()
-    """
-    logger = get_logger("error_logger")
-    logger.error(
-        f"MSG_ID={msg_id} | ERROR={type(error).__name__}: {error}\n{traceback_str}"
-    )
-
-
-def get_last_n_errors(n: int = 30) -> List[str]:
-    """
-    Read the last n lines from the error log file.
-
-    Args:
-        n: Number of lines to return
-
-    Returns:
-        List of log line strings
-    """
-    if not os.path.exists(ERROR_FILE):
-        return []
-    try:
-        with open(ERROR_FILE, "r", encoding="utf-8") as f:
-            lines = f.readlines()
-        return [line.rstrip() for line in lines[-n:]]
-    except Exception as e:
-        return [f"Failed to read error log: {e}"]
+    return "".join(all_lines[-lines:]) if all_lines else "(empty log)"

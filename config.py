@@ -1,214 +1,171 @@
+"""
+Central configuration loader and validator.
+Loads from .env, validates required fields, exposes helpers.
+"""
+
 import os
-import sys
-import json
-from collections import deque
-from typing import Optional, Any
+import logging
+from pathlib import Path
+from dotenv import load_dotenv
 
+load_dotenv()
 
-# ─────────────────────────────────────────────
-# Raw env reads
-# ─────────────────────────────────────────────
+logger = logging.getLogger("config")
 
-def _get_env(key: str, default: Any = None) -> Any:
-    return os.environ.get(key, default)
-
-
-def _get_int(key: str, default: Optional[int] = None) -> Optional[int]:
-    val = os.environ.get(key)
-    if val is None:
-        return default
-    try:
-        return int(val)
-    except ValueError:
-        return default
-
-
-def _get_float(key: str, default: float = 2.0) -> float:
-    val = os.environ.get(key)
-    if val is None:
-        return default
-    try:
-        return float(val)
-    except ValueError:
-        return default
-
-
-def _get_bool(key: str, default: bool = True) -> bool:
-    val = os.environ.get(key, "").strip().lower()
-    if val in ("1", "true", "yes", "on"):
-        return True
-    if val in ("0", "false", "no", "off"):
-        return False
-    return default
-
-
-# ─────────────────────────────────────────────
-# Required variables (validated later)
-# ─────────────────────────────────────────────
-
-API_ID: int = _get_int("API_ID", 0)  # type: ignore
-API_HASH: str = _get_env("API_HASH", "")
-BOT_TOKEN: str = _get_env("BOT_TOKEN", "")
-ADMIN_ID: int = _get_int("ADMIN_ID", 0)  # type: ignore
-SOURCE_ID: int = _get_int("SOURCE_ID", 0)  # type: ignore
-DEST_ID: int = _get_int("DEST_ID", 0)  # type: ignore
-
-# Multi-source / multi-dest (comma-separated negative IDs, e.g. "-100111,-100222")
-def _parse_id_list(key: str) -> list:
-    raw = os.environ.get(key, "").strip()
-    if not raw:
-        return []
-    result = []
-    for part in raw.split(","):
-        part = part.strip()
-        try:
-            result.append(int(part))
-        except ValueError:
-            pass
-    return result
-
-SOURCE_IDS_ENV: list = _parse_id_list("SOURCE_IDS")
-DEST_IDS_ENV: list   = _parse_id_list("DEST_IDS")
-
-# ─────────────────────────────────────────────
-# Optional variables with defaults
-# ─────────────────────────────────────────────
-
-DELAY: float = _get_float("DELAY", 2.0)
-MAX_RETRIES: int = _get_int("MAX_RETRIES", 3)  # type: ignore
-PIN_ENABLED: bool = _get_bool("PIN_ENABLED", True)
-PIN_INTERVAL: int = _get_int("PIN_INTERVAL", 2000)  # type: ignore
-PIN_TEXT: str = _get_env("PIN_TEXT", "📌 Batch {n} — Messages {start} to {end}")
-
-CAPTION_ADD_START: str = _get_env("CAPTION_ADD_START", "")
-CAPTION_ADD_END: str = _get_env("CAPTION_ADD_END", "")
-CAPTION_REPLACE: str = _get_env("CAPTION_REPLACE", "")
-CAPTION_REMOVE: str = _get_env("CAPTION_REMOVE", "")
-CAPTION_REMOVE_LINES: str = _get_env("CAPTION_REMOVE_LINES", "")
-
-# ─────────────────────────────────────────────
-# Telethon connection params
-# ─────────────────────────────────────────────
-
-TELETHON_CONNECTION_PARAMS: dict = {
-    "connection_retries": 10,
-    "retry_delay": 5,
-    "timeout": 30,
-    "request_retries": 10,
+# ---------------------------------------------------------------------------
+# Quality → yt-dlp format string map
+# ---------------------------------------------------------------------------
+QUALITY_MAP = {
+    "best": (
+        "bestvideo[height<=?2160][ext=mp4]+bestaudio[ext=m4a]/"
+        "bestvideo+bestaudio/best"
+    ),
+    "1080": (
+        "bestvideo[height<=?1080][ext=mp4]+bestaudio[ext=m4a]/"
+        "bestvideo[height<=?1080]+bestaudio/best[height<=?1080]"
+    ),
+    "720": (
+        "bestvideo[height<=?720][ext=mp4]+bestaudio[ext=m4a]/"
+        "bestvideo[height<=?720]+bestaudio/best[height<=?720]"
+    ),
+    "480": (
+        "bestvideo[height<=?480][ext=mp4]+bestaudio[ext=m4a]/"
+        "best[height<=?480]"
+    ),
+    "audio": "bestaudio[ext=m4a]/bestaudio",
 }
 
-# ─────────────────────────────────────────────
-# Validation
-# ─────────────────────────────────────────────
+QUALITY_LABELS = {
+    "best": "📊 Best",
+    "1080": "📺 1080p",
+    "720": "📺 720p",
+    "480": "📺 480p",
+    "audio": "🎵 Audio",
+}
 
-def validate_config() -> None:
-    """Validate all required environment variables. Exit on failure."""
-    errors = []
 
-    if not API_ID or API_ID == 0:
-        errors.append("❌ API_ID is missing or invalid (must be a positive integer)")
+class Config:
+    """Singleton-ish config loaded from environment."""
 
-    if not API_HASH:
-        errors.append("❌ API_HASH is missing")
-    elif len(API_HASH) < 30:
-        errors.append(f"❌ API_HASH looks invalid (too short: {len(API_HASH)} chars, expected >= 30)")
+    # --- Telegram ---
+    API_ID: int = int(os.getenv("API_ID", "0"))
+    API_HASH: str = os.getenv("API_HASH", "")
+    BOT_TOKEN: str = os.getenv("BOT_TOKEN", "")
+    OWNER_ID: int = int(os.getenv("OWNER_ID", "0"))
+    DEST_CHAT_ID: int = int(os.getenv("DEST_CHAT_ID", "0"))
 
-    if not BOT_TOKEN:
-        errors.append("❌ BOT_TOKEN is missing")
+    # --- Download ---
+    PARALLEL_DOWNLOADS: int = int(os.getenv("PARALLEL_DOWNLOADS", "3"))
+    DEFAULT_QUALITY: str = os.getenv("DEFAULT_QUALITY", "best")
+    PROGRESS_INTERVAL: int = int(os.getenv("PROGRESS_INTERVAL", "3"))
+    MAX_RETRIES: int = int(os.getenv("MAX_RETRIES", "3"))
 
-    if not ADMIN_ID or ADMIN_ID == 0:
-        errors.append("❌ ADMIN_ID is missing or invalid (must be a positive integer)")
+    # --- Paths ---
+    DOWNLOAD_DIR: Path = Path(os.getenv("DOWNLOAD_DIR", "./downloads"))
+    DATA_DIR: Path = Path(os.getenv("DATA_DIR", "./data"))
 
-    if not SOURCE_ID or SOURCE_ID == 0:
-        errors.append("❌ SOURCE_ID is missing")
-    elif SOURCE_ID > 0:
-        errors.append(f"❌ SOURCE_ID must be negative (got {SOURCE_ID})")
+    # --- YouTube Anti-Bot / Authentication ---
+    # Path to cookies.txt (Netscape format) — export from browser
+    COOKIES_PATH: str = os.getenv("COOKIES_PATH", "./data/cookies.txt")
+    # Path to browser executable for auto-cookie extraction (e.g. "chrome", "firefox")
+    COOKIES_FROM_BROWSER: str = os.getenv("COOKIES_FROM_BROWSER", "")
+    # OAuth2 is no longer supported by YouTube (removed 2024). Left for reference only.
+    OAUTH_CACHE: str = os.getenv("OAUTH_CACHE", "")
+    # PO-Token (Proof of Origin) — copy from browser devtools if needed
+    PO_TOKEN: str = os.getenv("PO_TOKEN", "")
+    # Sleep between requests to avoid rate-limiting (seconds)
+    SLEEP_INTERVAL: float = float(os.getenv("SLEEP_INTERVAL", "3"))
+    # Maximum sleep for random jitter (seconds)
+    MAX_SLEEP_INTERVAL: float = float(os.getenv("MAX_SLEEP_INTERVAL", "8"))
+    # Rate limit: max downloads per hour (0 = unlimited)
+    RATE_LIMIT: int = int(os.getenv("RATE_LIMIT", "0"))
+    # Custom User-Agent override (leave empty for yt-dlp default)
+    USER_AGENT: str = os.getenv("USER_AGENT", "")
 
-    if not DEST_ID or DEST_ID == 0:
-        errors.append("❌ DEST_ID is missing")
-    elif DEST_ID > 0:
-        errors.append(f"❌ DEST_ID must be negative (got {DEST_ID})")
+    # --- Storage ---
+    MAX_DISK_GB: float = float(os.getenv("MAX_DISK_GB", "10"))
+    DISK_SAFETY_MARGIN_GB: float = float(os.getenv("DISK_SAFETY_MARGIN_GB", "1.5"))
+    DISK_ALERT_PERCENT: int = int(os.getenv("DISK_ALERT_PERCENT", "85"))
 
-    if SOURCE_ID and DEST_ID and SOURCE_ID == DEST_ID:
-        errors.append("❌ SOURCE_ID and DEST_ID must not be the same channel")
+    # --- Upload/Split ---
+    SPLIT_SIZE_MB: int = int(os.getenv("SPLIT_SIZE_MB", "1900"))
+    TG_MAX_UPLOAD_MB: int = int(os.getenv("TG_MAX_UPLOAD_MB", "1990"))
 
-    if CAPTION_REPLACE:
-        try:
-            parsed = json.loads(CAPTION_REPLACE)
-            if not isinstance(parsed, dict):
-                errors.append("❌ CAPTION_REPLACE must be a JSON object (dict), e.g. {\"old\": \"new\"}")
-        except json.JSONDecodeError as e:
-            errors.append(f"❌ CAPTION_REPLACE is not valid JSON: {e}")
+    # --- Features ---
+    DAILY_REPORT: bool = os.getenv("DAILY_REPORT", "true").lower() == "true"
+    DAILY_REPORT_HOUR: int = int(os.getenv("DAILY_REPORT_HOUR", "22"))
 
-    if errors:
-        print("\n🚨 CONFIGURATION ERRORS:\n")
+    # --- Caption ---
+    CAPTION_TEMPLATE: str = os.getenv(
+        "CAPTION_TEMPLATE",
+        "**{title}**\n\n📺 {channel}\n⏱ `{duration}`  ·  📅 `{upload_date}`\n🔗 {url}",
+    )
+
+    # ------------------------------------------------------------------
+    # Helpers
+    # ------------------------------------------------------------------
+    @classmethod
+    def split_size_bytes(cls) -> int:
+        return cls.SPLIT_SIZE_MB * 1024 * 1024
+
+    @classmethod
+    def tg_max_bytes(cls) -> int:
+        return cls.TG_MAX_UPLOAD_MB * 1024 * 1024
+
+    @classmethod
+    def safety_margin_bytes(cls) -> int:
+        return int(cls.DISK_SAFETY_MARGIN_GB * 1024 * 1024 * 1024)
+
+    # ------------------------------------------------------------------
+    # Validation
+    # ------------------------------------------------------------------
+    @classmethod
+    def validate(cls) -> list[str]:
+        """Return list of missing/wrong config keys (empty = all good)."""
+        errors: list[str] = []
+
+        if not cls.API_ID or cls.API_ID == 0:
+            errors.append("API_ID is missing or zero")
+        if not cls.API_HASH:
+            errors.append("API_HASH is missing")
+        if not cls.BOT_TOKEN:
+            errors.append("BOT_TOKEN is missing")
+        if not cls.OWNER_ID or cls.OWNER_ID == 0:
+            errors.append("OWNER_ID is missing or zero")
+        if not cls.DEST_CHAT_ID or cls.DEST_CHAT_ID == 0:
+            errors.append("DEST_CHAT_ID is missing or zero")
+
+        if cls.PARALLEL_DOWNLOADS < 1:
+            errors.append("PARALLEL_DOWNLOADS must be >= 1")
+        if cls.PARALLEL_DOWNLOADS > 5:
+            errors.append("PARALLEL_DOWNLOADS must be <= 5")
+        if cls.DEFAULT_QUALITY not in QUALITY_MAP:
+            errors.append(f"DEFAULT_QUALITY must be one of {list(QUALITY_MAP)}")
+        if cls.PROGRESS_INTERVAL < 3:
+            errors.append("PROGRESS_INTERVAL must be >= 3")
+        if cls.PROGRESS_INTERVAL > 15:
+            errors.append("PROGRESS_INTERVAL must be <= 15")
+        if cls.MAX_RETRIES < 0:
+            errors.append("MAX_RETRIES must be >= 0")
+
+        # Ensure directories exist
+        cls.DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
+        cls.DATA_DIR.mkdir(parents=True, exist_ok=True)
+
         for err in errors:
-            print(f"  {err}")
-        print("\nFix these environment variables and restart.\n")
-        sys.exit(1)
+            logger.error("Config error: %s", err)
 
-    print("✅ Configuration validated successfully")
+        if not errors:
+            logger.info("Configuration validated successfully")
 
-
-def caption_modifications_enabled() -> bool:
-    """Return True if ANY caption modification env var is set and non-empty."""
-    return any([
-        CAPTION_ADD_START.strip(),
-        CAPTION_ADD_END.strip(),
-        CAPTION_REPLACE.strip(),
-        CAPTION_REMOVE.strip(),
-        CAPTION_REMOVE_LINES.strip(),
-    ])
+        return errors
 
 
-# ─────────────────────────────────────────────
-# Global State
-# ─────────────────────────────────────────────
-
-class State:
-    """Global singleton state shared across all modules."""
-
-    def __init__(self):
-        self.status: str = "IDLE"
-        self.phone: Optional[str] = None
-        self.phone_code_hash: Optional[str] = None
-        self.otp_sent_at: Optional[float] = None
-        self.userbot: Optional[Any] = None
-        self.session_string: Optional[str] = None
-        self.pause_flag: bool = False
-        self.cancel_flag: bool = False
-        self.cloning_active: bool = False
-        self.processed: int = 0
-        self.failed: int = 0
-        self.albums_count: int = 0
-        self.total_messages: int = 0
-        self.current_id: int = 0
-        self.start_time: Optional[Any] = None
-        self.status_message_id: Optional[int] = None
-        self.index_msg_id: Optional[int] = None
-        self.batch_number: int = 0
-        self.recent_activity: deque = deque(maxlen=5)
-        self.bot_client: Optional[Any] = None
-        self.batches_list: list = []
-        self.skipped: int = 0
-        self.source_name: str = "Source Channel"
-        self.dest_name: str = "Destination Channel"
-        self.delall_chat_id: Optional[int] = None
-        self.delall_active: bool = False
-        # Multi-source tracking
-        self.current_source_id: int = 0
-        self.current_source_name: str = ""
-        self.sources_done: list = []
-        # Retry tracking
-        self.retry_active: bool = False
-        # Source selection (empty = use all)
-        self.selected_source_ids: list = []
-        # Per-source info: {source_id: {"name": str, "count": int}}
-        self.source_counts: dict = {}
-        # Flood-wait tracking
-        self.floodwait_until: Optional[float] = None
-        # Delall count (0 = all)
-        self.delall_count: int = 0
+def quality_format(quality: str) -> str:
+    """Return yt-dlp format string for given quality key."""
+    return QUALITY_MAP.get(quality, QUALITY_MAP["best"])
 
 
-state = State()
+def quality_label(quality: str) -> str:
+    """Return display label for quality key."""
+    return QUALITY_LABELS.get(quality, quality)
